@@ -1,0 +1,498 @@
+# -*- coding: utf-8 -*-
+"""
+ydsync_gui.py — GUI-обёртка для rclone (синхронизация с Яндекс Диском).
+
+Возможности:
+  * Выбор источника, назначения (remote:path), режима sync/copy.
+  * Ограничение частоты запросов, исключения системных/временных файлов.
+  * Кнопки: предпросмотр (dry-run), синхронизация, создание задачи в Планировщике.
+  * Логирование в файл + окно вывода.
+
+Режимы запуска:
+  (без аргументов)   — открыть GUI
+  --run              — выполнить синхронизацию без GUI (для Планировщика задач)
+  --run-dry          — выполнить предпросмотр без GUI
+  --print-cmd        — вывести команду rclone и выйти (отладка)
+"""
+
+import argparse
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox, scrolledtext
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(APP_DIR, "ydsync_config.json")
+RCLONE = "rclone"
+TASK_NAME = "YDSync"
+
+DEFAULT_CONFIG = {
+    "source": r"D:\YD\YandexDisk",
+    "dest": "ydisk:",
+    "mode": "sync",  # sync | copy
+    "tpslimit": 5,
+    "exclude_desktop_ini": True,
+    "exclude_thumbs": True,
+    "exclude_temp": True,
+    "log_sync": os.path.join(APP_DIR, "sync.log"),
+    "log_dry": os.path.join(APP_DIR, "dry_run.log"),
+}
+
+
+# --------------------------------------------------------------------------
+# Конфигурация
+# --------------------------------------------------------------------------
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                cfg.update(json.load(f))
+        except Exception as e:
+            print("Не удалось прочитать конфиг: %s" % e, file=sys.stderr)
+    return cfg
+
+
+def save_config(cfg):
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+
+
+# --------------------------------------------------------------------------
+# Построение команды rclone
+# --------------------------------------------------------------------------
+def build_command(cfg, dry_run=False):
+    cmd = [RCLONE, cfg["mode"], cfg["source"], cfg["dest"]]
+    if dry_run:
+        cmd.append("--dry-run")
+    cmd += ["--progress", "--tpslimit", str(cfg.get("tpslimit", 5))]
+    log = cfg.get("log_dry") if dry_run else cfg.get("log_sync")
+    if log:
+        cmd += ["--log-file", log]
+    cmd += ["--log-level", "INFO"]
+    if cfg.get("exclude_desktop_ini"):
+        cmd += ["--exclude", "desktop.ini"]
+    if cfg.get("exclude_thumbs"):
+        cmd += ["--exclude", "Thumbs.db"]
+    if cfg.get("exclude_temp"):
+        cmd += ["--exclude", "~$*"]
+    return cmd
+
+
+def run_headless(dry_run=False):
+    """Запуск синхронизации без GUI (для Планировщика задач)."""
+    cfg = load_config()
+    cmd = build_command(cfg, dry_run=dry_run)
+    log = cfg.get("log_dry") if dry_run else cfg.get("log_sync")
+    try:
+        with open(log, "a", encoding="utf-8") as lf:
+            lf.write("\n=== %s : %s ===\n" % (
+                "DRY-RUN" if dry_run else "SYNC",
+                __import__("datetime").datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+        proc = subprocess.run(cmd, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL)
+        return proc.returncode
+    except Exception as e:
+        try:
+            with open(log, "a", encoding="utf-8") as lf:
+                lf.write("ОШИБКА запуска: %s\n" % e)
+        except Exception:
+            pass
+        return 1
+
+
+# --------------------------------------------------------------------------
+# Вспомогательное
+# --------------------------------------------------------------------------
+def pythonw_path():
+    exe = sys.executable
+    cand = os.path.join(os.path.dirname(exe), "pythonw.exe")
+    return cand if os.path.exists(cand) else exe
+
+
+def task_exists():
+    try:
+        r = subprocess.run(["schtasks", "/Query", "/TN", TASK_NAME],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+# --------------------------------------------------------------------------
+# GUI
+# --------------------------------------------------------------------------
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.cfg = load_config()
+        self.proc = None
+        self.q = queue.Queue()
+
+        root.title("Yandex Disk Sync — управление синхронизацией")
+        root.geometry("760x640")
+        root.minsize(680, 560)
+
+        pad = {"padx": 8, "pady": 4}
+        frm = ttk.Frame(root)
+        frm.pack(fill="both", expand=True, padx=10, pady=10)
+
+        # --- Источник ---
+        ttk.Label(frm, text="Источник (локальная папка):").grid(row=0, column=0, sticky="w", **pad)
+        self.var_source = tk.StringVar(value=self.cfg["source"])
+        ttk.Entry(frm, textvariable=self.var_source).grid(row=0, column=1, sticky="ew", **pad)
+        ttk.Button(frm, text="Обзор…", command=self.browse_source).grid(row=0, column=2, **pad)
+
+        # --- Назначение ---
+        ttk.Label(frm, text="Назначение (remote:path):").grid(row=1, column=0, sticky="w", **pad)
+        self.var_dest = tk.StringVar(value=self.cfg["dest"])
+        ttk.Entry(frm, textvariable=self.var_dest).grid(row=1, column=1, sticky="ew", **pad)
+        ttk.Label(frm, text="напр. ydisk:  или  ydisk:Backup").grid(row=1, column=2, sticky="w", **pad)
+
+        # --- Режим ---
+        ttk.Label(frm, text="Режим:").grid(row=2, column=0, sticky="w", **pad)
+        self.var_mode = tk.StringVar(value=self.cfg["mode"])
+        mode_frm = ttk.Frame(frm)
+        mode_frm.grid(row=2, column=1, sticky="w", **pad)
+        ttk.Radiobutton(mode_frm, text="sync (зеркало, удаляет в облаке)",
+                        variable=self.var_mode, value="sync").pack(side="left")
+        ttk.Radiobutton(mode_frm, text="copy (только копирование)",
+                        variable=self.var_mode, value="copy").pack(side="left", padx=12)
+
+        # --- tpslimit ---
+        ttk.Label(frm, text="Лимит запросов (--tpslimit):").grid(row=3, column=0, sticky="w", **pad)
+        self.var_tps = tk.IntVar(value=self.cfg["tpslimit"])
+        ttk.Spinbox(frm, from_=1, to=50, textvariable=self.var_tps, width=6).grid(row=3, column=1, sticky="w", **pad)
+
+        # --- Исключения ---
+        ttk.Label(frm, text="Исключать:").grid(row=4, column=0, sticky="nw", **pad)
+        exc_frm = ttk.Frame(frm)
+        exc_frm.grid(row=4, column=1, columnspan=2, sticky="w", **pad)
+        self.var_ex_desktop = tk.BooleanVar(value=self.cfg["exclude_desktop_ini"])
+        self.var_ex_thumbs = tk.BooleanVar(value=self.cfg["exclude_thumbs"])
+        self.var_ex_temp = tk.BooleanVar(value=self.cfg["exclude_temp"])
+        ttk.Checkbutton(exc_frm, text="desktop.ini", variable=self.var_ex_desktop).pack(side="left")
+        ttk.Checkbutton(exc_frm, text="Thumbs.db", variable=self.var_ex_thumbs).pack(side="left", padx=12)
+        ttk.Checkbutton(exc_frm, text="~$* (временные Office)", variable=self.var_ex_temp).pack(side="left")
+
+        frm.columnconfigure(1, weight=1)
+
+        # --- Подключение / авторизация ---
+        conn_frm = ttk.LabelFrame(root, text="Подключение к Яндекс Диску (rclone remote)")
+        conn_frm.pack(fill="x", padx=10, pady=6)
+        ttk.Label(conn_frm, text="Remote:").pack(side="left", padx=(6, 2), pady=6)
+        self.var_remote = tk.StringVar(value=self.remote_name(self.cfg.get("dest", "ydisk:")))
+        ttk.Entry(conn_frm, textvariable=self.var_remote, width=14).pack(side="left", pady=6)
+        self.btn_check = ttk.Button(conn_frm, text="Проверить подключение",
+                                    command=self.check_connection)
+        self.btn_check.pack(side="left", padx=6, pady=6)
+        self.btn_auth = ttk.Button(conn_frm, text="Авторизоваться (открыть браузер)",
+                                   command=self.authorize)
+        self.btn_auth.pack(side="left", padx=6, pady=6)
+        self.lbl_conn = ttk.Label(conn_frm, text="")
+        self.lbl_conn.pack(side="left", padx=8)
+
+        # --- Кнопки ---
+        btn_frm = ttk.Frame(root)
+        btn_frm.pack(fill="x", padx=10)
+        self.btn_save = ttk.Button(btn_frm, text="Сохранить настройки", command=self.save)
+        self.btn_save.pack(side="left", padx=4, pady=4)
+        self.btn_dry = ttk.Button(btn_frm, text="Предпросмотр (dry-run)", command=lambda: self.start(dry_run=True))
+        self.btn_dry.pack(side="left", padx=4, pady=4)
+        self.btn_run = ttk.Button(btn_frm, text="Синхронизировать", command=lambda: self.start(dry_run=False))
+        self.btn_run.pack(side="left", padx=4, pady=4)
+        self.btn_stop = ttk.Button(btn_frm, text="Стоп", command=self.stop, state="disabled")
+        self.btn_stop.pack(side="left", padx=4, pady=4)
+
+        sched_frm = ttk.LabelFrame(root, text="Автоматический запуск (Планировщик задач Windows)")
+        sched_frm.pack(fill="x", padx=10, pady=6)
+        self.btn_task_create = ttk.Button(sched_frm, text="Создать/обновить задачу…", command=self.schedule_dialog)
+        self.btn_task_create.pack(side="left", padx=4, pady=6)
+        self.btn_task_del = ttk.Button(sched_frm, text="Удалить задачу", command=self.delete_task)
+        self.btn_task_del.pack(side="left", padx=4, pady=6)
+        self.btn_task_run = ttk.Button(sched_frm, text="Запустить задачу сейчас", command=self.run_task_now)
+        self.btn_task_run.pack(side="left", padx=4, pady=6)
+        self.lbl_task = ttk.Label(sched_frm, text="")
+        self.lbl_task.pack(side="left", padx=10)
+        self.refresh_task_label()
+
+        # --- Лог ---
+        ttk.Label(root, text="Журнал:").pack(anchor="w", padx=10)
+        self.log = scrolledtext.ScrolledText(root, height=18, wrap="none",
+                                             font=("Consolas", 9))
+        self.log.pack(fill="both", expand=True, padx=10, pady=(0, 6))
+        self.log.configure(state="disabled")
+
+        logbar = ttk.Frame(root)
+        logbar.pack(fill="x", padx=10, pady=(0, 10))
+        ttk.Button(logbar, text="Открыть папку с логами", command=self.open_logs).pack(side="left")
+        ttk.Button(logbar, text="Очистить журнал", command=self.clear_log).pack(side="left", padx=6)
+
+        self.root.after(100, self.poll_queue)
+
+    # ---------------- UI helpers ----------------
+    def browse_source(self):
+        d = filedialog.askdirectory(initialdir=self.var_source.get() or "D:\\")
+        if d:
+            self.var_source.set(d)
+
+    def collect_cfg(self):
+        cfg = dict(self.cfg)
+        cfg["source"] = self.var_source.get().strip()
+        cfg["dest"] = self.var_dest.get().strip()
+        cfg["mode"] = self.var_mode.get()
+        cfg["tpslimit"] = int(self.var_tps.get())
+        cfg["exclude_desktop_ini"] = bool(self.var_ex_desktop.get())
+        cfg["exclude_thumbs"] = bool(self.var_ex_thumbs.get())
+        cfg["exclude_temp"] = bool(self.var_ex_temp.get())
+        return cfg
+
+    def save(self):
+        self.cfg = self.collect_cfg()
+        save_config(self.cfg)
+        self.append_log("[настройки сохранены в %s]\n" % CONFIG_PATH)
+        messagebox.showinfo("Сохранено", "Настройки сохранены:\n%s" % CONFIG_PATH)
+
+    def append_log(self, text):
+        self.log.configure(state="normal")
+        self.log.insert("end", text)
+        self.log.see("end")
+        self.log.configure(state="disabled")
+
+    def clear_log(self):
+        self.log.configure(state="normal")
+        self.log.delete("1.0", "end")
+        self.log.configure(state="disabled")
+
+    def open_logs(self):
+        os.startfile(APP_DIR)
+
+    # ---------------- Подключение / авторизация ----------------
+    @staticmethod
+    def remote_name(dest):
+        """Из 'ydisk:' или 'ydisk:Backup' вернуть 'ydisk'."""
+        return dest.split(":", 1)[0].strip() or "ydisk"
+
+    def check_connection(self):
+        remote = self.var_remote.get().strip().rstrip(":")
+        self.lbl_conn.configure(text="проверка…")
+        self.append_log("\n>>> rclone lsd %s:\n" % remote)
+
+        def worker():
+            try:
+                r = subprocess.run([RCLONE, "lsd", remote + ":"],
+                                   capture_output=True, text=True,
+                                   encoding="utf-8", errors="replace",
+                                   creationflags=subprocess.CREATE_NO_WINDOW)
+                if r.returncode == 0:
+                    self.q.put("[подключение OK: %s: доступен]\n%s\n" % (remote, r.stdout))
+                else:
+                    self.q.put("[ОШИБКА подключения %s:]\n%s%s\n" % (remote, r.stdout, r.stderr))
+            except FileNotFoundError:
+                self.q.put("[ОШИБКА: rclone не найден в PATH]\n")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def authorize(self):
+        remote = self.var_remote.get().strip().rstrip(":")
+        if not remote:
+            messagebox.showwarning("Remote", "Укажите имя remote (например, ydisk).")
+            return
+        if not messagebox.askyesno(
+                "Авторизация",
+                "Запустить настройку подключения '%s'?\n\n"
+                "Откроется окно ввода. Для OAuth rclone откроет браузер — "
+                "войдите в аккаунт Яндекса и подтвердите доступ.\n\n"
+                "Продолжить?" % remote):
+            return
+        # Запускаем интерактивную настройку в отдельном окне консоли.
+        cmd = "%s config reconnect %s:" % (RCLONE, remote)
+        try:
+            subprocess.Popen('start "rclone authorize %s" cmd /k "%s"' % (remote, cmd),
+                             shell=True)
+            self.append_log("\n[открыто окно авторизации rclone для '%s:']\n"
+                            "После входа в браузере вернитесь сюда и нажмите "
+                            "\"Проверить подключение\".\n" % remote)
+        except Exception as e:
+            messagebox.showerror("Ошибка", str(e))
+
+    # ---------------- Запуск rclone ----------------
+    def start(self, dry_run=False):
+        if self.proc is not None:
+            messagebox.showwarning("Уже выполняется", "Дождитесь завершения или нажмите Стоп.")
+            return
+        self.cfg = self.collect_cfg()
+        save_config(self.cfg)
+        cmd = build_command(self.cfg, dry_run=dry_run)
+        self.append_log("\n>>> %s\n" % " ".join(cmd))
+        self.set_running(True)
+        try:
+            self.proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW)
+        except FileNotFoundError:
+            self.append_log("ОШИБКА: rclone не найден в PATH.\n")
+            self.set_running(False)
+            self.proc = None
+            return
+        t = threading.Thread(target=self._reader, args=(self.proc,), daemon=True)
+        t.start()
+
+    def _reader(self, proc):
+        try:
+            for line in iter(proc.stdout.readline, ""):
+                self.q.put(line)
+        finally:
+            proc.stdout.close()
+            self.q.put(None)
+
+    def poll_queue(self):
+        try:
+            while True:
+                item = self.q.get_nowait()
+                if item is None:
+                    rc = self.proc.returncode if self.proc else -1
+                    self.append_log("\n[завершено, код возврата: %s]\n" % rc)
+                    self.proc = None
+                    self.set_running(False)
+                else:
+                    self.append_log(item)
+                    if item.startswith("[подключение OK"):
+                        self.lbl_conn.configure(text="подключение OK")
+                    elif item.startswith("[ОШИБКА подключения") or item.startswith("[ОШИБКА: rclone"):
+                        self.lbl_conn.configure(text="ошибка подключения")
+        except queue.Empty:
+            pass
+        self.root.after(100, self.poll_queue)
+
+    def stop(self):
+        if self.proc is not None:
+            self.proc.terminate()
+            self.append_log("\n[остановлено пользователем]\n")
+
+    def set_running(self, running):
+        state = "disabled" if running else "normal"
+        for b in (self.btn_save, self.btn_dry, self.btn_run, self.btn_task_create,
+                  self.btn_task_del, self.btn_task_run, self.btn_check, self.btn_auth):
+            b.configure(state=state)
+        self.btn_stop.configure(state="normal" if running else "disabled")
+
+    # ---------------- Планировщик задач ----------------
+    def task_command(self):
+        return '"%s" "%s" --run' % (pythonw_path(),
+                                    os.path.join(APP_DIR, "ydsync_gui.py"))
+
+    def refresh_task_label(self):
+        if task_exists():
+            self.lbl_task.configure(text="Задача '%s' зарегистрирована" % TASK_NAME)
+        else:
+            self.lbl_task.configure(text="Задача '%s' не создана" % TASK_NAME)
+
+    def schedule_dialog(self):
+        win = tk.Toplevel(self.root)
+        win.title("Создание задачи в Планировщике")
+        win.geometry("420x230")
+        win.transient(self.root)
+        win.grab_set()
+
+        ttk.Label(win, text="Тип запуска:").pack(anchor="w", padx=12, pady=(12, 0))
+        trig = tk.StringVar(value="onlogon")
+        ttk.Radiobutton(win, text="При входе в систему", variable=trig, value="onlogon").pack(anchor="w", padx=24)
+        ttk.Radiobutton(win, text="Ежедневно", variable=trig, value="daily").pack(anchor="w", padx=24)
+        ttk.Radiobutton(win, text="Каждые N часов", variable=trig, value="hourly").pack(anchor="w", padx=24)
+
+        row = ttk.Frame(win)
+        row.pack(anchor="w", padx=24, pady=8)
+        ttk.Label(row, text="Время (ЧЧ:ММ):").pack(side="left")
+        var_time = tk.StringVar(value="12:00")
+        ttk.Entry(row, textvariable=var_time, width=7).pack(side="left", padx=6)
+        ttk.Label(row, text="или интервал (ч):").pack(side="left", padx=(12, 0))
+        var_hours = tk.IntVar(value=6)
+        ttk.Spinbox(row, from_=1, to=23, textvariable=var_hours, width=4).pack(side="left", padx=6)
+
+        def create():
+            exe = pythonw_path()
+            script = os.path.join(APP_DIR, "ydsync_gui.py")
+            tr = '"%s" "%s" --run' % (exe, script)
+            cmd = ["schtasks", "/Create", "/TN", TASK_NAME, "/TR", tr, "/F"]
+            t = trig.get()
+            if t == "onlogon":
+                cmd += ["/SC", "ONLOGON"]
+            elif t == "daily":
+                cmd += ["/SC", "DAILY", "/ST", var_time.get().strip()]
+            else:
+                cmd += ["/SC", "HOURLY", "/MO", str(int(var_hours.get()))]
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, encoding="cp866")
+                if r.returncode == 0:
+                    messagebox.showinfo("Готово", "Задача '%s' создана.\n\n%s" % (TASK_NAME, r.stdout.strip()))
+                    win.destroy()
+                else:
+                    messagebox.showerror("Ошибка",
+                        "Не удалось создать задачу.\n\n%s\n%s" % (r.stdout, r.stderr) +
+                        "\n\nВозможно, требуются права администратора.")
+            except Exception as e:
+                messagebox.showerror("Ошибка", str(e))
+            self.refresh_task_label()
+
+        ttk.Button(win, text="Создать", command=create).pack(pady=12)
+
+    def delete_task(self):
+        if not task_exists():
+            messagebox.showinfo("Нет задачи", "Задача '%s' не найдена." % TASK_NAME)
+            return
+        if not messagebox.askyesno("Удаление", "Удалить задачу '%s'?" % TASK_NAME):
+            return
+        r = subprocess.run(["schtasks", "/Delete", "/TN", TASK_NAME, "/F"],
+                           capture_output=True, text=True, encoding="cp866")
+        if r.returncode == 0:
+            messagebox.showinfo("Готово", "Задача удалена.")
+        else:
+            messagebox.showerror("Ошибка", r.stdout + r.stderr)
+        self.refresh_task_label()
+
+    def run_task_now(self):
+        if not task_exists():
+            messagebox.showinfo("Нет задачи", "Сначала создайте задачу.")
+            return
+        r = subprocess.run(["schtasks", "/Run", "/TN", TASK_NAME],
+                           capture_output=True, text=True, encoding="cp866")
+        if r.returncode == 0:
+            self.append_log("\n[задача запущена вручную]\n")
+        else:
+            messagebox.showerror("Ошибка", r.stdout + r.stderr)
+
+
+# --------------------------------------------------------------------------
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--run", action="store_true", help="выполнить синхронизацию без GUI")
+    parser.add_argument("--run-dry", action="store_true", help="выполнить предпросмотр без GUI")
+    parser.add_argument("--print-cmd", action="store_true", help="вывести команду и выйти")
+    args = parser.parse_args()
+
+    if args.print_cmd:
+        print(" ".join(build_command(load_config(), dry_run=args.run_dry)))
+        return 0
+    if args.run or args.run_dry:
+        return run_headless(dry_run=args.run_dry)
+
+    try:
+        from ctypes import windll
+        windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
