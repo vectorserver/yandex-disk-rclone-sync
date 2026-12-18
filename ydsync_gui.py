@@ -202,6 +202,7 @@ class App:
         self.cfg = load_config()
         self.proc = None
         self._lock = None
+        self._phase = None
         self.q = queue.Queue()
 
         root.title("Yandex Disk Sync — управление синхронизацией")
@@ -306,8 +307,13 @@ class App:
         self.lbl_status.pack(side="left")
         self.pbar = ttk.Progressbar(status_frm, mode="determinate", maximum=100)
         self.pbar.pack(side="left", fill="x", expand=True, padx=6)
-        self.lbl_pct = ttk.Label(status_frm, text="", width=16, anchor="e")
+        self.lbl_pct = ttk.Label(status_frm, text="", width=34, anchor="e")
         self.lbl_pct.pack(side="left")
+
+        # --- Текущая активность (перезаписываемая строка rclone) ---
+        self.lbl_activity = ttk.Label(root, text="", anchor="w",
+                                      foreground="#555555")
+        self.lbl_activity.pack(side="bottom", fill="x", padx=10)
 
         # --- Лог (занимает всё оставшееся место) ---
         self.log = scrolledtext.ScrolledText(root, height=12, wrap="none",
@@ -428,8 +434,10 @@ class App:
         self.append_log("\n>>> %s\n" % " ".join(cmd))
         self.set_running(True)
         self._lock = lock
+        self._phase = None
         self.pbar["value"] = 0
         self.lbl_pct.configure(text="")
+        self.lbl_activity.configure(text="")
         self.set_status("предпросмотр…" if dry_run else "синхронизация…",
                         indeterminate=True)
         try:
@@ -448,7 +456,9 @@ class App:
         t.start()
 
     def _reader(self, proc):
-        """Читаем поток, разбивая и по \\n, и по \\r (для строк прогресса rclone)."""
+        """Читаем поток rclone, различая разделители:
+        \\n — обычная строка журнала, \\r — перезаписываемая строка прогресса.
+        Отдаём кортеж (разделитель, текст)."""
         buf = ""
         try:
             while True:
@@ -457,12 +467,12 @@ class App:
                     break
                 if chunk in ("\r", "\n"):
                     if buf:
-                        self.q.put(buf)
+                        self.q.put((chunk, buf))
                         buf = ""
                 else:
                     buf += chunk
             if buf:
-                self.q.put(buf)
+                self.q.put(("\n", buf))
         finally:
             proc.stdout.close()
             self.q.put(None)
@@ -479,17 +489,44 @@ class App:
                     if self._lock is not None:
                         self._lock.release()
                         self._lock = None
-                elif self._is_progress(item):
-                    self._update_progress(item)
                 else:
-                    self.append_log(item)
-                    if item.startswith("[подключение OK"):
-                        self.lbl_conn.configure(text="подключение OK")
-                    elif item.startswith("[ОШИБКА подключения") or item.startswith("[ОШИБКА: rclone"):
-                        self.lbl_conn.configure(text="ошибка подключения")
+                    sep, text = item
+                    # rclone может склеивать строки статистики без перевода строки —
+                    # разделяем их перед обработкой.
+                    for part in self._split_stat_lines(text):
+                        self._handle_line(part, sep)
         except queue.Empty:
             pass
         self.root.after(100, self.poll_queue)
+
+    STAT_PREFIXES = ("Transferred:", "Checks:", "Elapsed time:",
+                     "Errors:", "Transferring:", "Checking:")
+
+    @classmethod
+    def _split_stat_lines(cls, text):
+        import re
+        pattern = r"(?=(?:" + "|".join(
+            re.escape(p) for p in cls.STAT_PREFIXES) + r"))"
+        parts = re.split(pattern, text)
+        return [p for p in parts if p != ""]
+
+    def _handle_line(self, text, sep):
+        s = text.strip()
+        if not s:
+            return
+        if self._is_progress(s):
+            self._update_progress(s)
+        elif s.startswith("Transferring:") or s.startswith("Checking:") or s.startswith("* "):
+            # Строка текущей активности (перезаписываемая) — не засоряем журнал.
+            self.lbl_activity.configure(text=s.lstrip("* ").strip())
+        elif sep == "\r":
+            self.lbl_activity.configure(text=s)
+        else:
+            self.append_log(text + "\n")
+            if text.startswith("[подключение OK"):
+                self.lbl_conn.configure(text="подключение OK")
+            elif text.startswith("[ОШИБКА подключения") or text.startswith("[ОШИБКА: rclone"):
+                self.lbl_conn.configure(text="ошибка подключения")
 
     @staticmethod
     def _is_progress(line):
@@ -500,16 +537,41 @@ class App:
     def _update_progress(self, line):
         import re
         s = line.strip()
-        m = re.search(r"(\d+)%", s)
-        if m and s.startswith("Transferred:"):
-            pct = int(m.group(1))
-            self.pbar["value"] = pct
-            # Показать объём, если есть
-            mm = re.search(r"([\d.]+\s*\w?i?B) / ([\d.]+\s*\w?i?B)", s)
-            if mm:
-                self.lbl_pct.configure(text="%s / %s" % (mm.group(1), mm.group(2)))
-            else:
-                self.lbl_pct.configure(text="%d%%" % pct)
+
+        # Фаза передачи: "Transferred:  1.234 GiB / 2.000 GiB, 62%, 5 MiB/s, ETA 10s"
+        if s.startswith("Transferred:"):
+            self._phase = "transfer"
+            m = re.search(r"([\d.]+\s*\w?i?B)\s*/\s*([\d.]+\s*\w?i?B),\s*(\d+)%", s)
+            if m:
+                pct = int(m.group(3))
+                self._set_bar(pct)
+                eta = re.search(r"ETA\s+([\d.]+[smhd]|\-)", s)
+                txt = "%s / %s   %d%%" % (m.group(1), m.group(2), pct)
+                if eta and eta.group(1) != "-":
+                    txt += "   осталось %s" % eta.group(1)
+                elif pct >= 100:
+                    txt += "   готово"
+                self.lbl_pct.configure(text=txt)
+            return
+
+        # Фаза проверки/сканирования: "Checks:  357 / 357, 100%, Listed 1173"
+        if s.startswith("Checks:"):
+            m = re.search(r"(\d+)\s*/\s*(\d+),\s*(\d+)%", s)
+            if m:
+                pct = int(m.group(3))
+                self._set_bar(pct)
+                if self._phase != "transfer":
+                    self.lbl_pct.configure(
+                        text="проверка %s / %s   %d%%" % (m.group(1), m.group(2), pct))
+            return
+
+    def _set_bar(self, pct):
+        try:
+            self.pbar.stop()
+        except Exception:
+            pass
+        self.pbar.configure(mode="determinate")
+        self.pbar["value"] = pct
 
     def set_status(self, text, indeterminate=False):
         self.lbl_status.configure(text=text)
@@ -550,6 +612,7 @@ class App:
         self.btn_stop.configure(state="normal" if running else "disabled")
         if not running:
             self.set_status("Готово", indeterminate=False)
+            self.lbl_activity.configure(text="")
 
     # ---------------- Планировщик задач ----------------
     def task_command(self):
