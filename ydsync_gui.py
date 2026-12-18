@@ -30,16 +30,29 @@ CONFIG_PATH = os.path.join(APP_DIR, "ydsync_config.json")
 RCLONE = "rclone"
 TASK_NAME = "YDSync"
 
+# Скрывать окна консоли у всех дочерних процессов (Windows).
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 DEFAULT_CONFIG = {
     "source": r"D:\YD\YandexDisk",
     "dest": "ydisk:",
-    "mode": "sync",  # sync | copy
+    "mode": "sync",  # sync | copy | bisync
     "tpslimit": 5,
     "exclude_desktop_ini": True,
     "exclude_thumbs": True,
     "exclude_temp": True,
     "log_sync": os.path.join(APP_DIR, "sync.log"),
     "log_dry": os.path.join(APP_DIR, "dry_run.log"),
+    # Двусторонняя синхронизация (bisync)
+    "bisync_conflict": "newer",   # none|newer|older|larger|smaller|path1|path2
+    "bisync_resync_mode": "newer",  # чем разрешать конфликт при первом --resync
+    "bisync_max_delete": 100,     # предохранитель от массовых удалений
+    "bisync_workdir": os.path.join(APP_DIR, "bisync_state"),
+    # Режим слежения (near real-time)
+    "watch_debounce": 8,          # секунд тишины после изменения
+    "watch_poll": 5,              # секунд между проверками локальных изменений
+    "watch_cloud_interval": 180,  # секунд между опросами облака
+    "watch_log": os.path.join(APP_DIR, "watch.log"),
 }
 
 
@@ -50,7 +63,7 @@ def load_config():
     cfg = dict(DEFAULT_CONFIG)
     if os.path.exists(CONFIG_PATH):
         try:
-            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
                 cfg.update(json.load(f))
         except Exception as e:
             print("Не удалось прочитать конфиг: %s" % e, file=sys.stderr)
@@ -83,10 +96,72 @@ def build_command(cfg, dry_run=False):
     return cmd
 
 
+def build_bisync_command(cfg, dry_run=False, resync=False):
+    """Двусторонняя синхронизация rclone bisync (ПК ⇄ облако)."""
+    cmd = [RCLONE, "bisync", cfg["source"], cfg["dest"]]
+    if resync:
+        cmd.append("--resync")
+        mode = cfg.get("bisync_resync_mode", "newer")
+        if mode and mode != "none":
+            cmd += ["--resync-mode", mode]
+    if dry_run:
+        cmd.append("--dry-run")
+    cmd += ["--tpslimit", str(cfg.get("tpslimit", 5))]
+    wd = cfg.get("bisync_workdir")
+    if wd:
+        cmd += ["--workdir", wd]
+    # Автовосстановление после обрывов
+    cmd += ["--resilient", "--recover"]
+    # Разрешение конфликтов
+    cmode = cfg.get("bisync_conflict", "newer")
+    if cmode and cmode != "none":
+        cmd += ["--conflict-resolve", cmode]
+    # Предохранитель от массовых удалений
+    md = int(cfg.get("bisync_max_delete", 100) or 0)
+    if md > 0:
+        cmd += ["--max-delete", str(md)]
+    log = cfg.get("log_dry") if dry_run else cfg.get("log_sync")
+    if log:
+        cmd += ["--log-file", log]
+    cmd += ["--log-level", "INFO"]
+    if cfg.get("exclude_desktop_ini"):
+        cmd += ["--exclude", "desktop.ini"]
+    if cfg.get("exclude_thumbs"):
+        cmd += ["--exclude", "Thumbs.db"]
+    if cfg.get("exclude_temp"):
+        cmd += ["--exclude", "~$*"]
+    return cmd
+
+
+def bisync_initialized(cfg):
+    """Проверяет, был ли уже успешный bisync (есть файлы состояния)."""
+    wd = cfg.get("bisync_workdir")
+    if not wd or not os.path.isdir(wd):
+        return False
+    try:
+        for root, dirs, files in os.walk(wd):
+            for fn in files:
+                if fn.endswith(".lst"):
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def build_command_for(cfg, dry_run=False, resync=False):
+    """Выбрать команду в зависимости от режима (sync/copy/bisync)."""
+    if cfg.get("mode") == "bisync":
+        # Первый запуск bisync обязательно требует --resync.
+        if not resync and not bisync_initialized(cfg):
+            resync = True
+        return build_bisync_command(cfg, dry_run=dry_run, resync=resync)
+    return build_command(cfg, dry_run=dry_run)
+
+
 def run_headless(dry_run=False):
     """Запуск синхронизации без GUI (для Планировщика задач)."""
     cfg = load_config()
-    cmd = build_command(cfg, dry_run=dry_run)
+    cmd = build_command_for(cfg, dry_run=dry_run)
     log = cfg.get("log_dry") if dry_run else cfg.get("log_sync")
 
     # Защита от дублей: если синхронизация уже идёт — тихо выходим.
@@ -106,7 +181,8 @@ def run_headless(dry_run=False):
                 "DRY-RUN" if dry_run else "SYNC",
                 __import__("datetime").datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
         proc = subprocess.run(cmd, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL)
+                              stderr=subprocess.DEVNULL,
+                              creationflags=NO_WINDOW)
         return proc.returncode
     except Exception as e:
         try:
@@ -187,7 +263,8 @@ def rclone_running():
 def task_exists():
     try:
         r = subprocess.run(["schtasks", "/Query", "/TN", TASK_NAME],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           creationflags=NO_WINDOW)
         return r.returncode == 0
     except Exception:
         return False
@@ -229,11 +306,13 @@ class App:
         ttk.Label(frm, text="Режим:").grid(row=2, column=0, sticky="w", **pad)
         self.var_mode = tk.StringVar(value=self.cfg["mode"])
         mode_frm = ttk.Frame(frm)
-        mode_frm.grid(row=2, column=1, sticky="w", **pad)
+        mode_frm.grid(row=2, column=1, columnspan=2, sticky="w", **pad)
         ttk.Radiobutton(mode_frm, text="sync (зеркало, удаляет в облаке)",
                         variable=self.var_mode, value="sync").pack(side="left")
         ttk.Radiobutton(mode_frm, text="copy (только копирование)",
-                        variable=self.var_mode, value="copy").pack(side="left", padx=12)
+                        variable=self.var_mode, value="copy").pack(side="left", padx=8)
+        ttk.Radiobutton(mode_frm, text="bisync (двусторонне)",
+                        variable=self.var_mode, value="bisync").pack(side="left", padx=8)
 
         # --- tpslimit ---
         ttk.Label(frm, text="Лимит запросов (--tpslimit):").grid(row=3, column=0, sticky="w", **pad)
@@ -291,6 +370,22 @@ class App:
         self.lbl_task = ttk.Label(sched_frm, text="")
         self.lbl_task.pack(side="left", padx=10)
         self.refresh_task_label()
+
+        # --- Постоянная синхронизация (наблюдатель) ---
+        watch_frm = ttk.LabelFrame(root, text="Постоянная синхронизация (почти реальное время)")
+        watch_frm.pack(fill="x", padx=10, pady=6)
+        self.btn_watch_start = ttk.Button(watch_frm, text="▶ Запустить наблюдение",
+                                          command=self.watch_start)
+        self.btn_watch_start.pack(side="left", padx=4, pady=6)
+        self.btn_watch_stop = ttk.Button(watch_frm, text="■ Остановить",
+                                         command=self.watch_stop)
+        self.btn_watch_stop.pack(side="left", padx=4, pady=6)
+        self.btn_watch_autostart = ttk.Button(watch_frm, text="Автозапуск при входе",
+                                              command=self.watch_toggle_autostart)
+        self.btn_watch_autostart.pack(side="left", padx=4, pady=6)
+        self.lbl_watch = ttk.Label(watch_frm, text="")
+        self.lbl_watch.pack(side="left", padx=10)
+        self.refresh_watch_label()
 
         # --- Нижние элементы: сначала прижимаем к низу, чтобы не обрезались ---
         # Порядок упаковки при side="bottom" инвертируется: первым упакованный
@@ -430,7 +525,7 @@ class App:
             return
         self.cfg = self.collect_cfg()
         save_config(self.cfg)
-        cmd = build_command(self.cfg, dry_run=dry_run)
+        cmd = build_command_for(self.cfg, dry_run=dry_run)
         self.append_log("\n>>> %s\n" % " ".join(cmd))
         self.set_running(True)
         self._lock = lock
@@ -614,6 +709,112 @@ class App:
             self.set_status("Готово", indeterminate=False)
             self.lbl_activity.configure(text="")
 
+    # ---------------- Наблюдатель (постоянная синхронизация) ----------------
+    WATCH_SCRIPT = os.path.join(APP_DIR, "ydsync_watch.py")
+
+    def watch_running(self):
+        try:
+            r = subprocess.run([sys.executable, self.WATCH_SCRIPT, "--status"],
+                               capture_output=True, text=True, timeout=10,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+            return "RUNNING" in (r.stdout or "")
+        except Exception:
+            return False
+
+    def refresh_watch_label(self):
+        if self.watch_running():
+            self.lbl_watch.configure(text="наблюдение активно")
+            self.btn_watch_start.configure(state="disabled")
+            self.btn_watch_stop.configure(state="normal")
+        else:
+            self.lbl_watch.configure(text="наблюдение остановлено")
+            self.btn_watch_start.configure(state="normal")
+            self.btn_watch_stop.configure(state="disabled")
+        self._update_watch_autostart_label()
+
+    def _watch_autostart_task(self):
+        return "YDSyncWatch"
+
+    def _watch_autostart_exists(self):
+        r = subprocess.run(["schtasks", "/Query", "/TN", self._watch_autostart_task()],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           creationflags=NO_WINDOW)
+        return r.returncode == 0
+
+    def _update_watch_autostart_label(self):
+        if self._watch_autostart_exists():
+            self.btn_watch_autostart.configure(text="Автозапуск: ВКЛ")
+        else:
+            self.btn_watch_autostart.configure(text="Автозапуск при входе")
+
+    def watch_start(self):
+        if self.var_mode.get() != "bisync":
+            if not messagebox.askyesno(
+                    "Включить двусторонний режим?",
+                    "Для постоянной синхронизации нужен режим bisync "
+                    "(двусторонний).\n\nПереключить режим на bisync и запустить?"):
+                return
+            self.var_mode.set("bisync")
+            self.cfg = self.collect_cfg()
+            save_config(self.cfg)
+        if self.watch_running():
+            messagebox.showinfo("Уже запущено", "Наблюдение уже активно.")
+            return
+        exe = pythonw_path()
+        try:
+            subprocess.Popen([exe, self.WATCH_SCRIPT],
+                             creationflags=subprocess.CREATE_NO_WINDOW | 0x00000008,
+                             cwd=APP_DIR)
+            self.append_log("[наблюдение запущено — почти реальное время]\n")
+            self.root.after(1500, self.refresh_watch_label)
+        except Exception as e:
+            messagebox.showerror("Ошибка", str(e))
+
+    def watch_stop(self):
+        # Останавливаем наблюдателя, снимая его мьютекс через taskkill по командной строке.
+        killed = False
+        try:
+            r = subprocess.run(
+                ["wmic", "process", "where",
+                 "commandline like '%%ydsync_watch.py%%'", "get", "processid"],
+                capture_output=True, text=True, encoding="cp866",
+                creationflags=NO_WINDOW)
+            for token in (r.stdout or "").split():
+                if token.isdigit():
+                    subprocess.run(["taskkill", "/PID", token, "/F"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   creationflags=NO_WINDOW)
+                    killed = True
+        except Exception:
+            pass
+        if killed:
+            self.append_log("[наблюдение остановлено]\n")
+        else:
+            self.append_log("[наблюдение не найдено]\n")
+        self.root.after(800, self.refresh_watch_label)
+
+    def watch_toggle_autostart(self):
+        task = self._watch_autostart_task()
+        if self._watch_autostart_exists():
+            subprocess.run(["schtasks", "/Delete", "/TN", task, "/F"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           creationflags=NO_WINDOW)
+            self.append_log("[автозапуск наблюдения выключен]\n")
+        else:
+            exe = pythonw_path()
+            tr = '"%s" "%s"' % (exe, self.WATCH_SCRIPT)
+            r = subprocess.run(["schtasks", "/Create", "/TN", task, "/TR", tr,
+                                "/SC", "ONLOGON", "/F"],
+                               capture_output=True, text=True, encoding="cp866",
+                               creationflags=NO_WINDOW)
+            if r.returncode == 0:
+                self.append_log("[автозапуск наблюдения включён]\n")
+            else:
+                messagebox.showerror("Ошибка",
+                    "Не удалось создать задачу (нужны права администратора?):\n\n"
+                    + (r.stdout or "") + (r.stderr or ""))
+        self._update_watch_autostart_label()
+
     # ---------------- Планировщик задач ----------------
     def task_command(self):
         return '"%s" "%s" --run' % (pythonw_path(),
@@ -660,7 +861,8 @@ class App:
             else:
                 cmd += ["/SC", "HOURLY", "/MO", str(int(var_hours.get()))]
             try:
-                r = subprocess.run(cmd, capture_output=True, text=True, encoding="cp866")
+                r = subprocess.run(cmd, capture_output=True, text=True,
+                                   encoding="cp866", creationflags=NO_WINDOW)
                 if r.returncode == 0:
                     messagebox.showinfo("Готово", "Задача '%s' создана.\n\n%s" % (TASK_NAME, r.stdout.strip()))
                     win.destroy()
@@ -681,7 +883,8 @@ class App:
         if not messagebox.askyesno("Удаление", "Удалить задачу '%s'?" % TASK_NAME):
             return
         r = subprocess.run(["schtasks", "/Delete", "/TN", TASK_NAME, "/F"],
-                           capture_output=True, text=True, encoding="cp866")
+                           capture_output=True, text=True, encoding="cp866",
+                           creationflags=NO_WINDOW)
         if r.returncode == 0:
             messagebox.showinfo("Готово", "Задача удалена.")
         else:
@@ -693,7 +896,8 @@ class App:
             messagebox.showinfo("Нет задачи", "Сначала создайте задачу.")
             return
         r = subprocess.run(["schtasks", "/Run", "/TN", TASK_NAME],
-                           capture_output=True, text=True, encoding="cp866")
+                           capture_output=True, text=True, encoding="cp866",
+                           creationflags=NO_WINDOW)
         if r.returncode == 0:
             self.append_log("\n[задача запущена вручную]\n")
         else:

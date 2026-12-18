@@ -7,5 +7,13 @@
   "exclude_thumbs": true,
   "exclude_temp": true,
   "log_sync": "sync.log",
-  "log_dry": "dry_run.log"
+  "log_dry": "dry_run.log",
+  "bisync_conflict": "newer",
+  "bisync_resync_mode": "newer",
+  "bisync_max_delete": 100,
+  "bisync_workdir": "bisync_state",
+  "watch_debounce": 8,
+  "watch_poll": 5,
+  "watch_cloud_interval": 180,
+  "watch_log": "watch.log"
 }

@@ -7,5 +7,13 @@
   "exclude_thumbs": true,
   "exclude_temp": true,
   "log_sync": "D:\\YD\\rclone\\sync.log",
-  "log_dry": "D:\\YD\\rclone\\dry_run.log"
+  "log_dry": "D:\\YD\\rclone\\dry_run.log",
+  "bisync_conflict": "newer",
+  "bisync_resync_mode": "newer",
+  "bisync_max_delete": 100,
+  "bisync_workdir": "D:\\YD\\rclone\\bisync_state",
+  "watch_debounce": 8,
+  "watch_poll": 5,
+  "watch_cloud_interval": 180,
+  "watch_log": "D:\\YD\\rclone\\watch.log"
 }
