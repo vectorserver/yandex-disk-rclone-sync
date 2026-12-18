@@ -88,6 +88,18 @@ def run_headless(dry_run=False):
     cfg = load_config()
     cmd = build_command(cfg, dry_run=dry_run)
     log = cfg.get("log_dry") if dry_run else cfg.get("log_sync")
+
+    # Защита от дублей: если синхронизация уже идёт — тихо выходим.
+    lock = SingleInstance()
+    if not lock.acquired:
+        try:
+            with open(log, "a", encoding="utf-8") as lf:
+                lf.write("\n=== %s : ПРОПУЩЕНО, другая синхронизация уже выполняется ===\n"
+                         % ("DRY-RUN" if dry_run else "SYNC"))
+        except Exception:
+            pass
+        return 0
+
     try:
         with open(log, "a", encoding="utf-8") as lf:
             lf.write("\n=== %s : %s ===\n" % (
@@ -103,15 +115,73 @@ def run_headless(dry_run=False):
         except Exception:
             pass
         return 1
+    finally:
+        lock.release()
 
 
 # --------------------------------------------------------------------------
 # Вспомогательное
 # --------------------------------------------------------------------------
+MUTEX_NAME = "Global\\YDSync_rclone_mutex"
+
+
+class SingleInstance:
+    """Именованный мьютекс Windows: не даёт запускать две синхронизации
+    одновременно (из GUI, Планировщика или .bat). Освобождается
+    автоматически при завершении или падении процесса."""
+
+    ERROR_ALREADY_EXISTS = 183
+
+    def __init__(self, name=MUTEX_NAME):
+        self.handle = None
+        self.acquired = False
+        try:
+            import ctypes
+            from ctypes import wintypes
+            self._ctypes = ctypes
+            self._wintypes = wintypes
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateMutexW.restype = wintypes.HANDLE
+            kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL,
+                                              wintypes.LPCWSTR]
+            handle = kernel32.CreateMutexW(None, True, name)
+            last_err = ctypes.get_last_error()
+            self.handle = handle
+            if not handle:
+                self.acquired = True  # не смогли проверить — не блокируем
+            elif last_err == self.ERROR_ALREADY_EXISTS:
+                self.acquired = False
+            else:
+                self.acquired = True
+        except Exception:
+            self.acquired = True  # на не-Windows просто пропускаем проверку
+
+    def release(self):
+        if self.handle:
+            try:
+                self._ctypes.windll.kernel32.ReleaseMutex(self.handle)
+                self._ctypes.windll.kernel32.CloseHandle(self.handle)
+            except Exception:
+                pass
+            self.handle = None
+        self.acquired = False
+
+
 def pythonw_path():
     exe = sys.executable
     cand = os.path.join(os.path.dirname(exe), "pythonw.exe")
     return cand if os.path.exists(cand) else exe
+
+
+def rclone_running():
+    """True, если уже запущен процесс rclone (напр. из .bat или Планировщика)."""
+    try:
+        r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq rclone.exe", "/NH"],
+                           capture_output=True, text=True, encoding="cp866",
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        return "rclone.exe" in (r.stdout or "")
+    except Exception:
+        return False
 
 
 def task_exists():
@@ -131,6 +201,7 @@ class App:
         self.root = root
         self.cfg = load_config()
         self.proc = None
+        self._lock = None
         self.q = queue.Queue()
 
         root.title("Yandex Disk Sync — управление синхронизацией")
@@ -220,18 +291,33 @@ class App:
         self.lbl_task.pack(side="left", padx=10)
         self.refresh_task_label()
 
-        # --- Лог ---
-        ttk.Label(root, text="Журнал:").pack(anchor="w", padx=10)
-        self.log = scrolledtext.ScrolledText(root, height=18, wrap="none",
-                                             font=("Consolas", 9))
-        self.log.pack(fill="both", expand=True, padx=10, pady=(0, 6))
-        self.log.configure(state="disabled")
-
+        # --- Нижние элементы: сначала прижимаем к низу, чтобы не обрезались ---
+        # Порядок упаковки при side="bottom" инвертируется: первым упакованный
+        # элемент оказывается самым нижним.
         logbar = ttk.Frame(root)
-        logbar.pack(fill="x", padx=10, pady=(0, 10))
+        logbar.pack(side="bottom", fill="x", padx=10, pady=(0, 10))
         ttk.Button(logbar, text="Открыть папку с логами", command=self.open_logs).pack(side="left")
         ttk.Button(logbar, text="Очистить журнал", command=self.clear_log).pack(side="left", padx=6)
 
+        # --- Статус + прогресс-бар ---
+        status_frm = ttk.Frame(root)
+        status_frm.pack(side="bottom", fill="x", padx=10, pady=(0, 4))
+        self.lbl_status = ttk.Label(status_frm, text="Готово", width=14, anchor="w")
+        self.lbl_status.pack(side="left")
+        self.pbar = ttk.Progressbar(status_frm, mode="determinate", maximum=100)
+        self.pbar.pack(side="left", fill="x", expand=True, padx=6)
+        self.lbl_pct = ttk.Label(status_frm, text="", width=16, anchor="e")
+        self.lbl_pct.pack(side="left")
+
+        # --- Лог (занимает всё оставшееся место) ---
+        self.log = scrolledtext.ScrolledText(root, height=12, wrap="none",
+                                             font=("Consolas", 9))
+        self.log.pack(side="bottom", fill="both", expand=True, padx=10, pady=(0, 6))
+        self.log.configure(state="disabled")
+
+        ttk.Label(root, text="Журнал:").pack(side="bottom", anchor="w", padx=10)
+
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(100, self.poll_queue)
 
     # ---------------- UI helpers ----------------
@@ -323,13 +409,29 @@ class App:
     # ---------------- Запуск rclone ----------------
     def start(self, dry_run=False):
         if self.proc is not None:
-            messagebox.showwarning("Уже выполняется", "Дождитесь завершения или нажмите Стоп.")
+            messagebox.showwarning("Уже выполняется",
+                                   "Дождитесь завершения или нажмите Стоп.")
+            return
+        # Проверка на дубли на уровне системы (GUI / Планировщик / .bat)
+        lock = SingleInstance()
+        if not lock.acquired or rclone_running():
+            lock.release()
+            messagebox.showwarning(
+                "Синхронизация уже идёт",
+                "Другая синхронизация уже запущена (в этом окне, из Планировщика "
+                "задач или из .bat-скрипта).\n\nДождитесь её завершения.")
+            self.set_status("уже выполняется", indeterminate=False)
             return
         self.cfg = self.collect_cfg()
         save_config(self.cfg)
         cmd = build_command(self.cfg, dry_run=dry_run)
         self.append_log("\n>>> %s\n" % " ".join(cmd))
         self.set_running(True)
+        self._lock = lock
+        self.pbar["value"] = 0
+        self.lbl_pct.configure(text="")
+        self.set_status("предпросмотр…" if dry_run else "синхронизация…",
+                        indeterminate=True)
         try:
             self.proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -339,14 +441,28 @@ class App:
             self.append_log("ОШИБКА: rclone не найден в PATH.\n")
             self.set_running(False)
             self.proc = None
+            lock.release()
+            self._lock = None
             return
         t = threading.Thread(target=self._reader, args=(self.proc,), daemon=True)
         t.start()
 
     def _reader(self, proc):
+        """Читаем поток, разбивая и по \\n, и по \\r (для строк прогресса rclone)."""
+        buf = ""
         try:
-            for line in iter(proc.stdout.readline, ""):
-                self.q.put(line)
+            while True:
+                chunk = proc.stdout.read(1)
+                if chunk == "":
+                    break
+                if chunk in ("\r", "\n"):
+                    if buf:
+                        self.q.put(buf)
+                        buf = ""
+                else:
+                    buf += chunk
+            if buf:
+                self.q.put(buf)
         finally:
             proc.stdout.close()
             self.q.put(None)
@@ -360,6 +476,11 @@ class App:
                     self.append_log("\n[завершено, код возврата: %s]\n" % rc)
                     self.proc = None
                     self.set_running(False)
+                    if self._lock is not None:
+                        self._lock.release()
+                        self._lock = None
+                elif self._is_progress(item):
+                    self._update_progress(item)
                 else:
                     self.append_log(item)
                     if item.startswith("[подключение OK"):
@@ -370,10 +491,56 @@ class App:
             pass
         self.root.after(100, self.poll_queue)
 
+    @staticmethod
+    def _is_progress(line):
+        s = line.strip()
+        return (s.startswith("Transferred:") or s.startswith("Checks:")
+                or s.startswith("Elapsed time:") or s.startswith("Errors:"))
+
+    def _update_progress(self, line):
+        import re
+        s = line.strip()
+        m = re.search(r"(\d+)%", s)
+        if m and s.startswith("Transferred:"):
+            pct = int(m.group(1))
+            self.pbar["value"] = pct
+            # Показать объём, если есть
+            mm = re.search(r"([\d.]+\s*\w?i?B) / ([\d.]+\s*\w?i?B)", s)
+            if mm:
+                self.lbl_pct.configure(text="%s / %s" % (mm.group(1), mm.group(2)))
+            else:
+                self.lbl_pct.configure(text="%d%%" % pct)
+
+    def set_status(self, text, indeterminate=False):
+        self.lbl_status.configure(text=text)
+        if indeterminate:
+            self.pbar.configure(mode="indeterminate")
+            self.pbar.start(80)
+        else:
+            try:
+                self.pbar.stop()
+            except Exception:
+                pass
+            self.pbar.configure(mode="determinate")
+
     def stop(self):
         if self.proc is not None:
             self.proc.terminate()
             self.append_log("\n[остановлено пользователем]\n")
+
+    def on_close(self):
+        if self.proc is not None:
+            if not messagebox.askyesno("Синхронизация идёт",
+                    "Синхронизация ещё выполняется. Прервать и выйти?"):
+                return
+            try:
+                self.proc.terminate()
+            except Exception:
+                pass
+        if self._lock is not None:
+            self._lock.release()
+            self._lock = None
+        self.root.destroy()
 
     def set_running(self, running):
         state = "disabled" if running else "normal"
@@ -381,6 +548,8 @@ class App:
                   self.btn_task_del, self.btn_task_run, self.btn_check, self.btn_auth):
             b.configure(state=state)
         self.btn_stop.configure(state="normal" if running else "disabled")
+        if not running:
+            self.set_status("Готово", indeterminate=False)
 
     # ---------------- Планировщик задач ----------------
     def task_command(self):
