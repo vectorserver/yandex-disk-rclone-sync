@@ -1,0 +1,11 @@
+{
+  "source": "D:\\YD\\YandexDisk",
+  "dest": "ydisk:",
+  "mode": "sync",
+  "tpslimit": 5,
+  "exclude_desktop_ini": true,
+  "exclude_thumbs": true,
+  "exclude_temp": true,
+  "log_sync": "D:\\YD\\rclone\\sync.log",
+  "log_dry": "D:\\YD\\rclone\\dry_run.log"
+}

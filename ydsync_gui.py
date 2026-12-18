@@ -303,11 +303,11 @@ class App:
         # --- Статус + прогресс-бар ---
         status_frm = ttk.Frame(root)
         status_frm.pack(side="bottom", fill="x", padx=10, pady=(0, 4))
-        self.lbl_status = ttk.Label(status_frm, text="Готово", width=14, anchor="w")
+        self.lbl_status = ttk.Label(status_frm, text="Готово", width=12, anchor="w")
         self.lbl_status.pack(side="left")
         self.pbar = ttk.Progressbar(status_frm, mode="determinate", maximum=100)
         self.pbar.pack(side="left", fill="x", expand=True, padx=6)
-        self.lbl_pct = ttk.Label(status_frm, text="", width=34, anchor="e")
+        self.lbl_pct = ttk.Label(status_frm, text="", width=40, anchor="e")
         self.lbl_pct.pack(side="left")
 
         # --- Текущая активность (перезаписываемая строка rclone) ---
@@ -540,17 +540,17 @@ class App:
 
         # Фаза передачи: "Transferred:  1.234 GiB / 2.000 GiB, 62%, 5 MiB/s, ETA 10s"
         if s.startswith("Transferred:"):
-            self._phase = "transfer"
             m = re.search(r"([\d.]+\s*\w?i?B)\s*/\s*([\d.]+\s*\w?i?B),\s*(\d+)%", s)
             if m:
+                self._phase = "transfer"
                 pct = int(m.group(3))
                 self._set_bar(pct)
                 eta = re.search(r"ETA\s+([\d.]+[smhd]|\-)", s)
-                txt = "%s / %s   %d%%" % (m.group(1), m.group(2), pct)
+                txt = "%s/%s  %d%%" % (m.group(1), m.group(2), pct)
                 if eta and eta.group(1) != "-":
-                    txt += "   осталось %s" % eta.group(1)
+                    txt += "  ~%s" % eta.group(1)
                 elif pct >= 100:
-                    txt += "   готово"
+                    txt += "  готово"
                 self.lbl_pct.configure(text=txt)
             return
 
@@ -562,7 +562,7 @@ class App:
                 self._set_bar(pct)
                 if self._phase != "transfer":
                     self.lbl_pct.configure(
-                        text="проверка %s / %s   %d%%" % (m.group(1), m.group(2), pct))
+                        text="проверка %s/%s  %d%%" % (m.group(1), m.group(2), pct))
             return
 
     def _set_bar(self, pct):
