@@ -476,11 +476,13 @@ class App:
                                    encoding="utf-8", errors="replace",
                                    creationflags=subprocess.CREATE_NO_WINDOW)
                 if r.returncode == 0:
-                    self.q.put("[подключение OK: %s: доступен]\n%s\n" % (remote, r.stdout))
+                    self.q.put(("\n", "[подключение OK: %s: доступен]\n%s" % (remote, r.stdout)))
                 else:
-                    self.q.put("[ОШИБКА подключения %s:]\n%s%s\n" % (remote, r.stdout, r.stderr))
+                    self.q.put(("\n", "[ОШИБКА подключения %s:]\n%s%s" % (remote, r.stdout, r.stderr)))
             except FileNotFoundError:
-                self.q.put("[ОШИБКА: rclone не найден в PATH]\n")
+                self.q.put(("\n", "[ОШИБКА: rclone не найден в PATH]"))
+            except Exception as e:
+                self.q.put(("\n", "[ОШИБКА проверки подключения: %s]" % e))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -585,13 +587,18 @@ class App:
                         self._lock.release()
                         self._lock = None
                 else:
-                    sep, text = item
+                    if isinstance(item, tuple):
+                        sep, text = item
+                    else:
+                        sep, text = "\n", str(item)
                     # rclone может склеивать строки статистики без перевода строки —
                     # разделяем их перед обработкой.
                     for part in self._split_stat_lines(text):
                         self._handle_line(part, sep)
         except queue.Empty:
             pass
+        except Exception as e:
+            self.append_log("\n[ошибка обработки вывода: %s]\n" % e)
         self.root.after(100, self.poll_queue)
 
     STAT_PREFIXES = ("Transferred:", "Checks:", "Elapsed time:",
