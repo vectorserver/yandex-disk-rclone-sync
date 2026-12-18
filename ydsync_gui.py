@@ -260,6 +260,41 @@ def rclone_running():
         return False
 
 
+def is_remote(path):
+    """True, если путь — это remote rclone (ydisk:...), а не локальный (D:\\...)."""
+    if not path:
+        return False
+    # Локальный путь: 'D:\\...', '\\\\server\\...' или есть разделитель '\\'
+    if len(path) >= 2 and path[1] == ":" and (len(path) == 2 or path[2] in "\\/"):
+        return False
+    if "\\" in path:
+        return False
+    # Есть ':' (ydisk: или ydisk:path) — считаем remote
+    return ":" in path
+
+
+def transfer_direction(cfg):
+    """Направление передачи: 'up' (на сервер), 'down' (на ПК), 'both' (двусторонне)."""
+    mode = cfg.get("mode")
+    if mode == "bisync":
+        return "both"
+    src_remote = is_remote(cfg.get("source", ""))
+    dst_remote = is_remote(cfg.get("dest", ""))
+    if src_remote and not dst_remote:
+        return "down"
+    if dst_remote and not src_remote:
+        return "up"
+    return "both"
+
+
+def direction_text(direction):
+    return {
+        "up": "загрузка на сервер…",
+        "down": "скачивание на ПК…",
+        "both": "двусторонний обмен…",
+    }.get(direction, "синхронизация…")
+
+
 def task_exists():
     try:
         r = subprocess.run(["schtasks", "/Query", "/TN", TASK_NAME],
@@ -398,11 +433,11 @@ class App:
         # --- Статус + прогресс-бар ---
         status_frm = ttk.Frame(root)
         status_frm.pack(side="bottom", fill="x", padx=10, pady=(0, 4))
-        self.lbl_status = ttk.Label(status_frm, text="Готово", width=12, anchor="w")
+        self.lbl_status = ttk.Label(status_frm, text="Готово", width=22, anchor="w")
         self.lbl_status.pack(side="left")
         self.pbar = ttk.Progressbar(status_frm, mode="determinate", maximum=100)
         self.pbar.pack(side="left", fill="x", expand=True, padx=6)
-        self.lbl_pct = ttk.Label(status_frm, text="", width=40, anchor="e")
+        self.lbl_pct = ttk.Label(status_frm, text="", width=30, anchor="e")
         self.lbl_pct.pack(side="left")
 
         # --- Текущая активность (перезаписываемая строка rclone) ---
@@ -535,8 +570,11 @@ class App:
         self.pbar["value"] = 0
         self.lbl_pct.configure(text="")
         self.lbl_activity.configure(text="")
-        self.set_status("предпросмотр…" if dry_run else "синхронизация…",
-                        indeterminate=True)
+        if dry_run:
+            self.set_status("проверка…", indeterminate=True)
+        else:
+            self.set_status(direction_text(transfer_direction(self.cfg)),
+                            indeterminate=True)
         try:
             self.proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
